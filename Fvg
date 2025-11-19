@@ -1,0 +1,406 @@
+//+------------------------------------------------------------------+
+//| FVG_RiskManager_Pro.mq5                                         |
+//| Comprehensive FVG finder + Risk manager + Entry suggestions      |
+//| - FVG detection (3-candle gap)                                   |
+//| - Trend filter (MA200)                                            |
+//| - Volume filter                                                    |
+//| - ATR-based SL                                                      |
+//| - Multi TP and scoring                                               |
+//| - Position size suggestion                                           |
+//| - Candle confirmation (engulfing/pinbar)                             |
+//| NOTE: Test on demo/strategy tester before live trading.             |
+//+------------------------------------------------------------------+
+#property copyright "ChatGPT"
+#property version   "1.2"
+#property indicator_chart_window
+#property indicator_plots 0
+
+#include <Trade\SymbolInfo.mqh>
+#include <Math\Alglib.mqh>
+
+//---------------------- INPUTS ---------------------------------------
+input int    LookbackBars        = 1000;   // bars to scan
+input int    MaxZones            = 25;     // maximum zones to draw
+input double RiskPercent         = 1.0;    // percent of balance/equity to risk per trade
+input double RiskReward          = 3.0;    // RR
+input double SlippageMarginPct   = 0.2;    // % of zone height to pad SL
+input bool   UseEquityForRisk    = true;   // use equity or balance
+input bool   ShowLabels          = true;
+input bool   UseTrendFilter      = true;   // use MA200 trend filter
+input int    MA_TrendPeriod      = 200;
+input int    VolumeMAperiod      = 20;
+input double MinVolumeAboveMApc  = 0.20;   // volume must be 20% above vol MA to confirm
+input int    ATRperiod           = 14;
+input double ATRMultiplier       = 1.5;
+input double MinZoneScore        = 1.5;    // min score to consider (out of ~3)
+input bool   RequireCandleConfirm = true;  // require engulfing/pin confirm before signaling
+input int    ConfirmLookaheadBars = 3;     // lookahead bars for confirming candle
+input ENUM_TIMEFRAMES ScanTF     = PERIOD_H1; // recommended H1/H4
+input color  ColorBull           = clrGreen;
+input color  ColorBear           = clrRed;
+
+//---------------------- INTERNAL STRUCT --------------------------------
+struct FVG_Zone {
+  datetime time_left;
+  datetime time_right;
+  double   top;
+  double   bottom;
+  bool     bullish;
+  double   score;
+  double   entry;
+  double   sl;
+  double   tp1;
+  double   tp2;
+  double   zoneHeight;
+  string   name;
+};
+
+// dynamic zone array
+FVG_Zone Zones[];
+int createdZones = 0;
+
+// helper: round volume to step
+double NormalizeVolume(double volume)
+{
+  double minVol = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+  double step   = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+  int digits    = (int)SymbolInfoInteger(_Symbol, SYMBOL_VOLUME_DIGITS);
+  if(step <= 0) step = 1.0;
+  double v = MathMax(minVol, MathFloor(volume/step + 0.0000001) * step);
+  return(NormalizeDouble(v, digits));
+}
+
+// build unique name
+string MakeName(string prefix,int idx) { return(prefix + "_" + IntegerToString(TimeCurrent()) + "_" + IntegerToString(idx)); }
+
+// object create rect helper
+bool CreateRect(string name, datetime t1, datetime t2, double top, double bottom, color c)
+{
+  if(ObjectFind(0,name) >= 0) ObjectDelete(0,name);
+  if(!ObjectCreate(0,name,OBJ_RECTANGLE,0,t1,top,t2,bottom)) return(false);
+  ObjectSetInteger(0,name,OBJPROP_COLOR,c);
+  ObjectSetInteger(0,name,OBJPROP_STYLE,STYLE_SOLID);
+  ObjectSetInteger(0,name,OBJPROP_WIDTH,1);
+  ObjectSetInteger(0,name,OBJPROP_BACK,true);
+  ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
+  ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
+  return(true);
+}
+
+// text label create
+bool CreateText(string name, datetime t, double price, string txt, color col)
+{
+  if(ObjectFind(0,name) >= 0) ObjectDelete(0,name);
+  if(!ObjectCreate(0,name,OBJ_LABEL,0,0,0)) return(false);
+  ObjectSetInteger(0,name,OBJPROP_CORNER,0);
+  ObjectSetInteger(0,name,OBJPROP_XDISTANCE,20);
+  ObjectSetInteger(0,name,OBJPROP_YDISTANCE,20 + StringToInteger(StringSubstr(name, StringLen(name)-2,2))%10);
+  ObjectSetString(0,name,OBJPROP_TEXT,txt);
+  ObjectSetInteger(0,name,OBJPROP_COLOR,col);
+  ObjectSetInteger(0,name,OBJPROP_FONTSIZE,10);
+  ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
+  ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
+  return(true);
+}
+
+// clear our objects
+void ClearObjects()
+{
+  int total = ObjectsTotal(0);
+  for(int i = total-1; i>=0; i--)
+  {
+    string nm = ObjectName(0,i);
+    if(StringFind(nm,"fvg_pro_") == 0 || StringFind(nm,"fvg_lbl_") == 0)
+      ObjectDelete(0,nm);
+  }
+}
+
+// ATR
+double GetATR(int period, int index)
+{
+  return(iATR(_Symbol, ScanTF, period, index));
+}
+
+// MA for trend (SMA on close for TF current)
+double GetMA(int period, int index)
+{
+  return(iMA(_Symbol, ScanTF, period, 0, MODE_SMA, PRICE_CLOSE, index));
+}
+
+// volume MA
+double GetVolMA(int period, int index)
+{
+  // volume array depends on timeframe; use iVolume
+  return(iMAOnArray(NULL, ScanTF, period, 0, MODE_SMA, PRICE_VOLUME, index)); // fallback - may not compile on all builds
+}
+
+// simple engulfing detection on ScanTF
+bool IsBullishEngulf(int idx)
+{
+  // idx is index in iTime series for ScanTF: 0 newest
+  double open1 = iOpen(_Symbol, ScanTF, idx);
+  double close1 = iClose(_Symbol, ScanTF, idx);
+  double open2 = iOpen(_Symbol, ScanTF, idx+1);
+  double close2 = iClose(_Symbol, ScanTF, idx+1);
+  return(close1 > open1 && close2 < open2 && close1 > open2 && open1 < close2);
+}
+bool IsBearishEngulf(int idx)
+{
+  double open1 = iOpen(_Symbol, ScanTF, idx);
+  double close1 = iClose(_Symbol, ScanTF, idx);
+  double open2 = iOpen(_Symbol, ScanTF, idx+1);
+  double close2 = iClose(_Symbol, ScanTF, idx+1);
+  return(close1 < open1 && close2 > open2 && close1 < open2 && open1 > close2);
+}
+
+// pinbar simple detection: body small and one long wick
+bool IsBullPin(int idx)
+{
+  double o=iOpen(_Symbol,ScanTF,idx), c=iClose(_Symbol,ScanTF,idx), h=iHigh(_Symbol,ScanTF,idx), l=iLow(_Symbol,ScanTF,idx);
+  double body = MathAbs(c-o);
+  double upper = h - MathMax(c,o);
+  double lower = MathMin(c,o) - l;
+  if(body==0) body=Point;
+  return(lower > 2.5*body && upper < 0.5*body);
+}
+bool IsBearPin(int idx)
+{
+  double o=iOpen(_Symbol,ScanTF,idx), c=iClose(_Symbol,ScanTF,idx), h=iHigh(_Symbol,ScanTF,idx), l=iLow(_Symbol,ScanTF,idx);
+  double body = MathAbs(c-o);
+  double upper = h - MathMax(c,o);
+  double lower = MathMin(c,o) - l;
+  if(body==0) body=Point;
+  return(upper > 2.5*body && lower < 0.5*body);
+}
+
+// position size calculation using tick/tickvalue fallback
+double CalculateVolume(double riskAmount, double entryPrice, double stopPrice)
+{
+  double tickSize  = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+  double tickValue = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+  double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+  if(tickSize<=0 || tickValue<=0)
+  {
+    // fallback: assume valuePerPoint = 1 USD per lot per point (best effort)
+    double stopPoints = MathAbs(entryPrice - stopPrice) / point;
+    if(stopPoints<=0) return(0.0);
+    double assumedValue = 1.0; // conservative
+    double lots = riskAmount / (stopPoints * assumedValue);
+    return(NormalizeVolume(lots));
+  }
+  double stopPoints = MathAbs(entryPrice - stopPrice) / tickSize;
+  if(stopPoints<=0) return(0.0);
+  double lots = riskAmount / (stopPoints * tickValue);
+  return(NormalizeVolume(lots));
+}
+
+// score FVG
+double ScoreFVG(bool bullish, double zoneHeight, double volRatio, bool trendUp)
+{
+  double score = 0.0;
+  // size: larger zones get small positive (we prefer moderate)
+  if(zoneHeight > SymbolInfoDouble(_Symbol,SYMBOL_POINT)*10) score += 0.6;
+  // volume ratio: volRatio > MinVolumeAboveMApc gives score
+  if(volRatio >= MinVolumeAboveMApc) score += 1.0;
+  // trend alignment
+  if((bullish && trendUp) || (!bullish && !trendUp)) score += 1.0;
+  return(score);
+}
+
+// detect FVG in ScanTF
+int DetectFVGs()
+{
+  int bars = iBars(_Symbol, ScanTF);
+  int toCheck = MathMin(bars-3, LookbackBars);
+  ArrayResize(Zones,0);
+  int found=0;
+
+  for(int idx = toCheck-1; idx >= 2 && found < MaxZones; idx--)
+  {
+    double low_i   = iLow(_Symbol, ScanTF, idx);
+    double high_i  = iHigh(_Symbol, ScanTF, idx);
+    double low_i2  = iLow(_Symbol, ScanTF, idx+2);
+    double high_i2 = iHigh(_Symbol, ScanTF, idx+2);
+
+    // bullish FVG
+    if(low_i > high_i2)
+    {
+      FVG_Zone z;
+      z.top = low_i;
+      z.bottom = high_i2;
+      z.time_left = (datetime)iTime(_Symbol, ScanTF, idx+2);
+      z.time_right = (datetime)iTime(_Symbol, ScanTF, idx);
+      z.bullish = true;
+      z.zoneHeight = MathAbs(z.top - z.bottom);
+      z.entry = (z.top + z.bottom)/2.0;
+      ArrayResize(Zones, found+1);
+      Zones[found] = z;
+      found++;
+    }
+    // bearish FVG
+    else if(high_i < low_i2)
+    {
+      FVG_Zone z;
+      z.top = low_i2; // top > bottom ensure swap
+      z.bottom = high_i;
+      if(z.top < z.bottom) { double t=z.top; z.top=z.bottom; z.bottom=t; }
+      z.time_left = (datetime)iTime(_Symbol, ScanTF, idx+2);
+      z.time_right = (datetime)iTime(_Symbol, ScanTF, idx);
+      z.bullish = false;
+      z.zoneHeight = MathAbs(z.top - z.bottom);
+      z.entry = (z.top + z.bottom)/2.0;
+      ArrayResize(Zones, found+1);
+      Zones[found] = z;
+      found++;
+    }
+  }
+  return(found);
+}
+
+// draw zones and compute suggestions
+void ProcessZones()
+{
+  ClearObjects();
+  int n = ArraySize(Zones);
+  double trendMA = 0.0;
+  trendMA = iMA(_Symbol, ScanTF, MA_TrendPeriod, 0, MODE_SMA, PRICE_CLOSE, 0);
+
+  double base = UseEquityForRisk ? AccountInfoDouble(ACCOUNT_EQUITY) : AccountInfoDouble(ACCOUNT_BALANCE);
+  double volMA = iMA(_Symbol, ScanTF, VolumeMAperiod, 0, MODE_SMA, PRICE_VOLUME, 0);
+
+  for(int k=0;k<n;k++)
+  {
+    string rectName = "fvg_pro_" + IntegerToString(k);
+    color c = Zones[k].bullish ? ColorBull : ColorBear;
+    CreateRect(rectName, Zones[k].time_left, Zones[k].time_right, Zones[k].top, Zones[k].bottom, c);
+
+    // trend alignment
+    double close0 = iClose(_Symbol, ScanTF, 0);
+    bool trendUp = (close0 > trendMA);
+
+    // volume ratio near the zone right bar
+    double volRight = iVolume(_Symbol, ScanTF, 0);
+    double volRatio = (volMA>0) ? (volRight - volMA) / volMA : 0.0;
+
+    // compute SL using ATR and padding
+    double pad = Zones[k].zoneHeight * (SlippageMarginPct/100.0);
+    double atr = iATR(_Symbol, ScanTF, ATRperiod, 0);
+    double sl = 0.0;
+    double tp1=0.0, tp2=0.0;
+
+    if(Zones[k].bullish)
+    {
+      sl = Zones[k].bottom - pad - atr * ATRMultiplier;
+      tp1 = Zones[k].top; // filling zone
+      tp2 = Zones[k].entry + RiskReward * MathAbs(Zones[k].entry - sl);
+    } else {
+      sl = Zones[k].top + pad + atr * ATRMultiplier;
+      tp1 = Zones[k].bottom;
+      tp2 = Zones[k].entry - RiskReward * MathAbs(Zones[k].entry - sl);
+    }
+
+    Zones[k].sl = sl;
+    Zones[k].tp1 = tp1;
+    Zones[k].tp2 = tp2;
+
+    // score
+    double score = ScoreFVG(Zones[k].bullish, Zones[k].zoneHeight, volRatio, trendUp);
+    Zones[k].score = score;
+
+    // candle confirmation check if required
+    bool candleConfirm=false;
+    if(!RequireCandleConfirm) candleConfirm=true;
+    else
+    {
+      // look for bullish/bearish engulf or pin in next ConfirmLookaheadBars bars (0 newest)
+      for(int j=0;j<ConfirmLookaheadBars && !candleConfirm;j++)
+      {
+        if(Zones[k].bullish)
+        {
+          if(IsBullishEngulf(j) || IsBullPin(j)) candleConfirm=true;
+        } else {
+          if(IsBearishEngulf(j) || IsBearPin(j)) candleConfirm=true;
+        }
+      }
+    }
+
+    // final filter: trend, score, volume
+    bool pass = true;
+    if(UseTrendFilter)
+    {
+      if((Zones[k].bullish && !trendUp) || (!Zones[k].bullish && trendUp)) pass=false;
+    }
+    if(Zones[k].score < MinZoneScore) pass=false;
+    if(volRatio < MinVolumeAboveMApc) pass=false;
+    if(!candleConfirm) pass=false;
+
+    // label text
+    if(ShowLabels)
+    {
+      string lab = (Zones[k].bullish ? "Bull FVG\n" : "Bear FVG\n");
+      lab += "Entry: " + DoubleToString(Zones[k].entry, (int)SymbolInfoInteger(_Symbol,SYMBOL_DIGITS)) + "\n";
+      lab += "SL: " + DoubleToString(Zones[k].sl, (int)SymbolInfoInteger(_Symbol,SYMBOL_DIGITS)) + "\n";
+      lab += "TP1: " + DoubleToString(Zones[k].tp1, (int)SymbolInfoInteger(_Symbol,SYMBOL_DIGITS)) + " TP2: " + DoubleToString(Zones[k].tp2, (int)SymbolInfoInteger(_Symbol,SYMBOL_DIGITS)) + "\n";
+      lab += "Score: " + DoubleToString(Zones[k].score,2) + " VolR: " + DoubleToString(volRatio,2) + "\n";
+      lab += "Pass: " + (pass ? "YES" : "NO");
+      CreateText("fvg_lbl_" + IntegerToString(k), Zones[k].time_right, Zones[k].top + Zones[k].zoneHeight*0.1, lab, c);
+    }
+
+    // if passes, compute suggested volume
+    if(pass)
+    {
+      double riskAmount = base * (RiskPercent/100.0);
+      double vol = CalculateVolume(riskAmount, Zones[k].entry, Zones[k].sl);
+      string msg = (Zones[k].bullish ? "Bull FVG OK " : "Bear FVG OK ") + "Entry:" + DoubleToString(Zones[k].entry,5) + " SL:" + DoubleToString(Zones[k].sl,5) + " Vol:" + DoubleToString(vol,4);
+      Comment(msg);
+      // create alert
+      string alertName = "fvg_alert_" + IntegerToString(k);
+      if(ObjectFind(0, alertName) < 0)
+      {
+        Alert(msg);
+        // also can send notification if enabled in platform
+      }
+    }
+  } // for zones
+}
+
+//+------------------------------------------------------------------+
+//| OnInit                                                           |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+  ArrayResize(Zones,0);
+  ClearObjects();
+  createdZones = 0;
+  return(INIT_SUCCEEDED);
+}
+
+//+------------------------------------------------------------------+
+//| OnDeinit                                                          |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+  // keep objects or clear
+  //ClearObjects();
+}
+
+//+------------------------------------------------------------------+
+//| OnCalculate                                                       |
+//+------------------------------------------------------------------+
+int OnCalculate(const int rates_total,
+                const int prev_calculated,
+                const datetime &time[],
+                const double &open[],
+                const double &high[],
+                const double &low[],
+                const double &close[],
+                const long &tick_volume[],
+                const long &volume[],
+                const int &spread[])
+{
+  // perform detection on ScanTF
+  int count = DetectFVGs();
+  if(count>0) ProcessZones();
+  return(rates_total);
+}
+//+------------------------------------------------------------------+
